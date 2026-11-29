@@ -178,7 +178,8 @@ async def llmsearch(request: Request):
     except Exception as e:
         return _logServerErr(clientIP, str(e))
 
-    prompt = _promptPlaintext(openAIRequest.messages)[:MAX_RECALL_ITEM_CHARS]
+    fullPrompt = _promptPlaintext(openAIRequest.messages)
+    prompt = fullPrompt[:MAX_RECALL_ITEM_CHARS]
 
     isStructured = not openAIRequest.response_format or bytes(openAIRequest.response_format) == b"null"
     try:
@@ -223,10 +224,12 @@ async def llmsearch(request: Request):
 
     return EventSourceResponse(_yieldSse(response, acc, isStructured),
         headers= { "Content-Type": "text/event-stream" },
-        background=BackgroundTask(_writeTurnResult, request.app.state, rwdb, turnID, acc, prompt))
+        background=BackgroundTask(_writeTurnResult, request.app.state, rwdb, turnID, acc, fullPrompt))
 
 def _isBusy(err: Exception) -> bool:
     return isinstance(err, sqlite3.OperationalError) and "database is locked" in str(err)
+
+_rwdbMutex = asyncio.Lock()
 
 async def _writeTurnResult(state, rwdb: aiosqlite.Connection, turnID: int, acc: SseAccumulator, prompt: str) -> None:
     acc.completion.flushPending()
@@ -237,10 +240,20 @@ async def _writeTurnResult(state, rwdb: aiosqlite.Connection, turnID: int, acc: 
     completed = 1 if acc.finishReason == "stop" else 0
     for attempt in range(5):
         try:
-            await rwdb.execute(
-                "UPDATE turns SET completion = NULLIF(?, ''), summary = NULLIF(?, ''), reasoning = NULLIF(?, ''), completed = ? WHERE turnID = ?",
-                (completion, summary, reasoning, completed, turnID),
-            )
+            async with _rwdbMutex:
+                await rwdb.execute("BEGIN IMMEDIATE")
+                try:
+                    await rwdb.execute(
+                        "UPDATE turns SET completion = NULLIF(?, ''), summary = NULLIF(?, ''), reasoning = NULLIF(?, ''), completed = ? WHERE turnID = ?",
+                        (completion, summary, reasoning, completed, turnID),
+                    )
+                    if completed == 1:
+                        await _feedFtsIndex(rwdb, turnID, prompt, summary)
+                    # a failed COMMIT leaves the tx open — the ROLLBACK below must cover it too
+                    await rwdb.execute("COMMIT")
+                except Exception:
+                    await rwdb.execute("ROLLBACK")
+                    raise
             break
         except Exception as e:
             if not _isBusy(e) or attempt == 4:
@@ -260,6 +273,53 @@ async def _writeTurnResult(state, rwdb: aiosqlite.Connection, turnID: int, acc: 
                 _embedTurnText(state, turnID, text))
             _embedTasks.add(embedTask)
             embedTask.add_done_callback(_embedTasks.discard)
+
+async def _feedFtsIndex(rwdb: aiosqlite.Connection, turnID: int, prompt: str, summary: str) -> bool:
+    if not prompt:
+        # only turn with prompt may be recalled
+        return False
+        
+    await rwdb.execute(
+        "INSERT INTO turns_kw_idx(rowid, prompt_text, summary_text) VALUES (?, ?, ?)",
+        (turnID, prompt, summary))
+    return True
+
+async def backfillFtsIndex(rwdb: aiosqlite.Connection) -> None:
+    # set the high-water mark, the latest turn already added into the keyword index,
+    # which should be 0 if building the keyword index for the first time from old db content
+    highWaterMark = (await (await rwdb.execute(
+        "SELECT COALESCE(MAX(rowid), 0) FROM turns_kw_idx")).fetchone())[0]
+
+    fed = 0
+    while True:
+        async with rwdb.execute(
+            "SELECT turnID, prompt, summary FROM turns"
+            " WHERE completed = 1 AND turnID > ? ORDER BY turnID LIMIT 256",
+            (highWaterMark,),
+        ) as cur:
+            rows = await cur.fetchall()
+        if not rows:
+            break
+
+        try:
+            await rwdb.execute("BEGIN IMMEDIATE")
+            try:
+                pageFed = 0
+                for turnID, prompt, summary in rows:
+                    if await _feedFtsIndex(rwdb, turnID, _promptPlaintext(prompt), summary or ""):
+                        pageFed += 1
+                await rwdb.execute("COMMIT")
+            except Exception:
+                await rwdb.execute("ROLLBACK")
+                raise
+        except Exception as e:
+            print(f"fts backfill insert failed after turn {highWaterMark}: {e}", file=sys.stderr)
+            return
+        fed += pageFed
+        highWaterMark = rows[-1][0]
+
+    if fed:
+        print(f"turns_kw_idx backfilled {fed} turns")
 
 async def _embedTurnText(state, turnID: int, text: str) -> None:
     try:

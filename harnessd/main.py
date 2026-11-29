@@ -79,6 +79,12 @@ async def lifespan(app: Starlette):
         waldb.executescript(CONNECTION_PRAGMAS)
     )
     app.state.rwdb = rwdb
+    try:
+        # keyword search backfill awaited, not spawned — else would race a live turn's FTS feed
+        await handlers.backfillFtsIndex(rwdb)
+    except Exception as e:
+        print(f"turns_kw_idx backfill failed: {e}", file=sys.stderr)
+        raise
     app.state.waldb = waldb
 
     walTask = asyncio.create_task(waloop(app.state))

@@ -8,6 +8,7 @@ dependencies = [
     "granian>=2.8.2",
     "httpx[http2]>=0.28.1",
     "msgspec>=0.21.1",
+    "numpy>=2.5.5",
     "sqliteai-vector>=1.2.0",
     "sse-starlette>=3.4.11",
     "starlette>=1.6.0",
