@@ -4,3 +4,4 @@ llmPlay project grade: 96.34/100
 llmHITL tutorial grade: 0.00/100
 llmAction project grade: 92.11/100
 llmVec tutorial grade: 100.00/100
+llmRAG tutorial grade: 100.00/100
